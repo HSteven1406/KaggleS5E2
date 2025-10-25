@@ -1,0 +1,336 @@
+---
+title: "BackpackPrediction"
+author: "Steven Hanssens"
+date: "2025-02-13"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(dplyr)
+library(ggplot2)
+library(lubridate)
+library(forcats) # Nécessaire pour fct_reorder()
+library(tidyr)
+library(corrplot)
+library(tidyverse)
+library(randomForest)
+library(mice)
+library(xgboost)
+library(caret)
+library(iml)
+library(Metrics)
+library(catboost)
+```
+
+## Loading Data
+
+Let's first load the data.
+
+```{r}
+train <- read.csv('./data/train.csv')
+train_extra <- read.csv('./data/training_extra.csv')
+test <- read.csv('./Data/test.csv')
+
+train <- rbind(train, train_extra)
+
+train <- train %>% rename(Weight=Weight.Capacity..kg.)
+test <- test %>% rename(Weight=Weight.Capacity..kg.)
+
+
+train <-subset(train, select=-id)
+test2 <-subset(test, select=-id)
+```
+
+## Exploration
+Now, we check the number of NA's in each column
+
+```{r}
+na_count <-sapply(train, function(y) sum(length(which(is.na(y)))))
+        data.frame(na_count)
+        
+na_count
+
+```
+
+Let's do some plotting to see how each column change the Price.
+
+### By Brand
+
+```{r}
+BrandGrouped <- train %>% group_by(Brand)
+boxplot(Price~Brand, data=BrandGrouped)
+```
+
+### By Material
+
+```{r}
+MaterialGrouped <- train %>% group_by(Material)
+boxplot(Price~Material, data=MaterialGrouped)
+```
+
+### By Size
+
+```{r}
+SizeGrouped <- train %>% group_by(Size)
+boxplot(Price~Size, data=SizeGrouped)
+```
+
+### By presence of Laptop Compartment
+
+```{r}
+LaptotGrouped <- train %>% group_by(Laptop.Compartment)
+boxplot(Price~Laptop.Compartment, data=LaptotGrouped)
+```
+
+### By being Waterproof or not
+
+```{r}
+WaterproofGrouped <- train %>% group_by(Waterproof)
+boxplot(Price~Waterproof, data=WaterproofGrouped)
+```
+
+### By Style
+
+```{r}
+StyleGrouped <- train %>% group_by(Style)
+boxplot(Price~Style, data=StyleGrouped)
+```
+
+### By Color
+
+```{r}
+ColorGrouped <- train %>% group_by(Color)
+boxplot(Price~Color, data=ColorGrouped)
+```
+
+### Correlation Matrix
+
+```{r}
+DfVarNum <- train %>% select_if (is.numeric)
+NoNADf <- na.omit(DfVarNum)
+
+CorMatrix <- cor(NoNADf)
+corrplot(CorMatrix, type="upper", order="hclust",tl.col = "black", tl.srt = 45)
+```
+
+### Importance of the NA's
+Let's check the importance of the 138 NA's in Weight Columns.
+
+```{r}
+NATable <- train[apply(
+  train, 1, function(x) any(is.na(x))
+),]
+
+boxplot(NATable$Price)
+boxplot(train$Price)
+```
+
+## Preprocessing Data
+We preprocess the train data by changing categorical columns to numerical.
+
+```{r}
+
+train <- train %>% mutate (
+    Weight= ifelse(is.na(Weight), mean(Weight, na.rm = TRUE), Weight))
+    
+train <- train %>% mutate(Brand= case_when(Brand == "" ~ 0, 
+                                  Brand == "Jansport" ~ 1,
+                                  Brand == "Under Armour" ~ 2,
+                                  Brand == "Nike" ~ 3,
+                                  Brand == "Adidas" ~ 4,
+                                  Brand == "Puma"~ 5)) %>%
+              mutate(Material = case_when(Material =="" ~ 0, 
+                                  Material == "Leather" ~ 1,
+                                  Material == "Canvas" ~ 2,
+                                  Material == "Nylon" ~ 3,
+                                  Material == "Polyester" ~ 4)) %>%
+              mutate(Size = case_when(Size =="" ~ 0, 
+                                  Size == "Small" ~ 1,
+                                  Size == "Medium" ~ 2,
+                                  Size == "Large" ~ 3)) %>%
+              mutate(Laptop.Compartment = case_when(Laptop.Compartment =="" ~ 0, 
+                                  Laptop.Compartment == "No" ~ 1,
+                                  Laptop.Compartment == "Yes" ~ 2)) %>%
+              mutate(Waterproof = case_when(Waterproof =="" ~ 0, 
+                                  Waterproof == "No" ~ 1,
+                                  Waterproof == "Yes" ~ 2)) %>%
+              mutate(Style = case_when(Style =="" ~ 0, 
+                                  Style == "Tote" ~ 1,
+                                  Style == "Messenger" ~ 2,
+                                  Style == "Backpack" ~ 3)) %>%
+              mutate(Color = case_when(Color =="" ~ 0, 
+                                  Color == "Black" ~ 1,
+                                  Color == "Green" ~ 2,
+                                  Color == "Red" ~ 3,
+                                  Color == "Blue" ~ 4,
+                                  Color == "Gray" ~ 5,
+                                  Color == "Pink" ~ 6))
+
+```
+
+## Building the model
+We make a partition of our train datas to have a validation set.
+
+```{r}
+set.seed(123)
+trainIndex <- createDataPartition(train$Price, p = 0.8, list = FALSE)
+trainData <- train[trainIndex, ]
+valData <- train[-trainIndex, ]
+```
+
+### Xgboost Model
+
+We build dMatrix to be able to use an xgboost model.
+
+```{r}
+trainDataMatrix <- xgb.DMatrix(data= as.matrix(subset(trainData, select=-Price)),
+                           label = trainData$Price)
+valMatrix <- xgb.DMatrix(data = as.matrix(subset(valData, select=-Price)), 
+                         label = valData$Price)
+```
+
+#### Searching the best parameters
+Let's try some combinations of parameters.
+
+This will be our possible combinations.
+```{r}
+grid <- expand.grid(   
+  eta = c(0.01, 0.1, 0.3),
+  max_depth = c(4, 6, 8),
+  subsample = c(0.7, 0.8, 0.9),
+  colsample_bytree = c(0.7, 0.8, 0.9)
+)
+
+```
+
+We build each models
+```{r}
+results <- apply(grid, 1, function(params) {
+  xgb.train(
+    params = as.list(params),
+    data = trainDataMatrix,
+    nrounds = 100,
+    nthread = 6
+  )
+})
+
+predGrid <- apply(as.array(results),1, function(model) {
+  predict(model, valMatrix)[[1]]
+})
+
+rmseGrid <- apply(predGrid,2, function(prediction) {
+  dataGrid <- data.frame(actual=valData$Price, predicted = prediction)
+  rmse(dataGrid$actual, dataGrid$predicted)
+})
+
+MinIndex <- which.min(rmseGrid)
+bestparams <- grid[MinIndex,]
+bestparams     # 0.3 6 0.9 0.8
+```
+
+
+#### Building
+Finally, we can build our model using the best combination of parameters.
+
+```{r}
+params <- list(
+  booster = "gbtree",
+  objective = "reg:squarederror",
+  eta = 0.1,
+  max_depth = 6,
+  colsample_bytree = 0.9,
+  subsample = 0.8
+#  lambda = 1,
+#  alpha = 0.5
+)
+
+trainMatrix <- xgb.DMatrix(data= as.matrix(subset(train, select=-Price)),
+                           label = train$Price)
+
+bst <- xgb.train(
+  params = params,
+  data = trainMatrix,
+  nrounds = 100,
+  nthread = 4  # Adjust the number of threads
+)
+```
+
+Now, let's see how each column participate in the value of the Price column.
+
+```{r}
+importance <- xgb.importance(feature_names = colnames(trainMatrix), model = bst)
+
+xgb.plot.importance(importance_matrix = importance)
+```
+
+<!-- We can predict the Price for our validation set and check the rmse. -->
+
+<!-- ```{r} -->
+<!-- pred <- predict(bst,valMatrix) -->
+<!-- data <- data.frame(actual = valData$Price, predicted = pred) -->
+<!-- rmse(data$actual,data$predicted) -->
+<!-- ``` -->
+
+### Catboost Model
+Another usable model is the catboost model.
+
+```{r}
+train$weight_discrete <- as.factor(train$Weight)
+train_pool <- catboost.load_pool(data = train_data[, features], label = train_data[[target]])
+```
+
+## Prediction
+We preprocess our test dataframe and make our prediction.
+
+```{r}
+test2 <- test2 %>% mutate(Brand= case_when(Brand == "" ~ 0, 
+                                         Brand == "Jansport" ~ 1,
+                                         Brand == "Under Armour" ~ 2,
+                                         Brand == "Nike" ~ 3,
+                                         Brand == "Adidas" ~ 4,
+                                         Brand == "Puma"~ 5)) %>%
+  mutate(Material = case_when(Material =="" ~ 0, 
+                              Material == "Leather" ~ 1,
+                              Material == "Canvas" ~ 2,
+                              Material == "Nylon" ~ 3,
+                              Material == "Polyester" ~ 4)) %>%
+  mutate(Size = case_when(Size =="" ~ 0, 
+                          Size == "Small" ~ 1,
+                          Size == "Medium" ~ 2,
+                          Size == "Large" ~ 3)) %>%
+  mutate(Laptop.Compartment = case_when(Laptop.Compartment =="" ~ 0, 
+                                        Laptop.Compartment == "No" ~ 1,
+                                        Laptop.Compartment == "Yes" ~ 2)) %>%
+  mutate(Waterproof = case_when(Waterproof =="" ~ 0, 
+                                Waterproof == "No" ~ 1,
+                                Waterproof == "Yes" ~ 2)) %>%
+  mutate(Style = case_when(Style =="" ~ 0, 
+                           Style == "Tote" ~ 1,
+                           Style == "Messenger" ~ 2,
+                           Style == "Backpack" ~ 3)) %>%
+  mutate(Color = case_when(Color =="" ~ 0, 
+                           Color == "Black" ~ 1,
+                           Color == "Green" ~ 2,
+                           Color == "Red" ~ 3,
+                           Color == "Blue" ~ 4,
+                           Color == "Gray" ~ 5,
+                           Color == "Pink" ~ 6))
+
+test$weight_discrete <- as.factor(test$Weight)
+
+test2$Price <- 0
+testMatrix <- xgb.DMatrix(data = as.matrix(subset(test2, select=-Price)), 
+                          label = test2$Price)
+
+pred <- predict(bst,testMatrix)
+```
+
+Now, we write our .csv file to do the submission.
+
+```{r}
+data <- data.frame(id = test$id, Price = pred)
+
+write.csv(data, file = "XGBoostFullMean_BestParams2.csv", row.names = F)
+```
+
